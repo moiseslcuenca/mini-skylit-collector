@@ -1,0 +1,74 @@
+name: Mini-Skylit CBOE Collector
+
+on:
+  schedule:
+    # Turno 1: 12:45 UTC (cubre 09:20-13:00 ET todo el año, en EST y EDT)
+    - cron: "45 12 * * 1-5"
+    # Turno 2: 16:25 UTC (cubre 12:55-16:15 ET todo el año, en EST y EDT)
+    - cron: "25 16 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modo de ejecución"
+        required: true
+        default: "once"
+        type: choice
+        options:
+          - once
+          - shift1
+          - shift2
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Determine shift mode
+        id: cfg
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "mode=${{ github.event.inputs.mode }}" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event.schedule }}" == "45 12 * * 1-5" ]; then
+            echo "mode=shift1" >> $GITHUB_OUTPUT
+          else
+            echo "mode=shift2" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run CBOE Collector
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: python -u collector.py --mode ${{ steps.cfg.outputs.mode }} --interval 60
+
+      - name: Upload Parquet to Google Drive (si RCLONE_CONF está configurado)
+        if: always() && secrets.RCLONE_CONF != ''
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          printf "%s\n" "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          YEAR=$(TZ="America/New_York" date +%Y)
+          MONTH=$(TZ="America/New_York" date +%m)
+          rclone copy data/ "gdrive:MiniSkylit_Data/${YEAR}/${MONTH}/" --include "*.parquet" -v
+
+      - name: Save Parquet backup as GitHub Artifact (90 días)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-data-${{ steps.cfg.outputs.mode }}-${{ github.run_id }}
+          path: data/*.parquet
+          retention-days: 90
+          if-no-files-found: ignore
