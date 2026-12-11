@@ -53,10 +53,14 @@ jobs:
         run: python -u collector.py --mode ${{ steps.cfg.outputs.mode }} --interval 60
 
       - name: Upload Parquet to Google Drive (si RCLONE_CONF está configurado)
-        if: always() && secrets.RCLONE_CONF != ''
+        if: always()
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "RCLONE_CONF no configurado aún; omitiendo subida a Google Drive."
+            exit 0
+          fi
           curl -fsSL https://rclone.org/install.sh | sudo bash
           mkdir -p ~/.config/rclone
           printf "%s\n" "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
