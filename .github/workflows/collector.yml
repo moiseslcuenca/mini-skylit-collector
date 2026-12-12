@@ -52,27 +52,49 @@ jobs:
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: python -u collector.py --mode ${{ steps.cfg.outputs.mode }} --interval 60
 
-      - name: Upload Parquet to Google Drive (si RCLONE_CONF está configurado)
+      - name: Upload Parquet privately to Google Drive
         if: always()
         env:
-          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
+          GDRIVE_WEBHOOK_SECRET: ${{ secrets.GDRIVE_WEBHOOK_SECRET }}
         run: |
-          if [ -z "$RCLONE_CONF" ]; then
-            echo "RCLONE_CONF no configurado aún; omitiendo subida a Google Drive."
-            exit 0
-          fi
-          curl -fsSL https://rclone.org/install.sh | sudo bash
-          mkdir -p ~/.config/rclone
-          printf "%s\n" "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
-          YEAR=$(TZ="America/New_York" date +%Y)
-          MONTH=$(TZ="America/New_York" date +%m)
-          rclone copy data/ "gdrive:MiniSkylit_Data/${YEAR}/${MONTH}/" --include "*.parquet" -v
+          python - << 'EOF'
+          import os, glob, base64, requests
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
 
-      - name: Save Parquet backup as GitHub Artifact (90 días)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: market-data-${{ steps.cfg.outputs.mode }}-${{ github.run_id }}
-          path: data/*.parquet
-          retention-days: 90
-          if-no-files-found: ignore
+          url = os.environ.get("GDRIVE_WEBHOOK_URL", "").strip()
+          token = os.environ.get("GDRIVE_WEBHOOK_SECRET", "").strip()
+          if not url or not token:
+              print("Faltan GDRIVE_WEBHOOK_URL o GDRIVE_WEBHOOK_SECRET.")
+              raise SystemExit(1)
+
+          now_ny = datetime.now(ZoneInfo("America/New_York"))
+          year, month = now_ny.strftime("%Y"), now_ny.strftime("%m")
+          files = sorted(glob.glob("data/*.parquet"))
+          if not files:
+              print("No hay archivos .parquet para subir.")
+              raise SystemExit(0)
+
+          for path in files:
+              name = os.path.basename(path)
+              with open(path, "rb") as f:
+                  raw = f.read()
+              print(f"Subiendo {name} ({len(raw)/1048576:.2f} MB) a Google Drive...")
+              r = requests.post(
+                  url,
+                  json={
+                      "token": token,
+                      "year": year,
+                      "month": month,
+                      "filename": name,
+                      "b64": base64.b64encode(raw).decode("ascii"),
+                  },
+                  timeout=180,
+              )
+              r.raise_for_status()
+              res = r.json()
+              if not res.get("ok"):
+                  raise RuntimeError(f"Error Drive en {name}: {res}")
+              print(f"OK Drive -> {res['file']} ({res['size']} bytes)")
+          EOF
