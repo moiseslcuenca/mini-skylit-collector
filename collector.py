@@ -1,11 +1,10 @@
 import os
 import re
-import sys
 import json
 import time
 import argparse
 from pathlib import Path
-from datetime import datetime, date
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
@@ -18,7 +17,6 @@ TICKERS = ["SPX", "SPY", "QQQ", "NDX", "VIX"]
 INDICES = {"SPX", "NDX", "RUT", "VIX", "DJX"}
 YAHOO_CANDLE_SYMS = ["^GSPC", "ES=F", "SPY", "QQQ", "^NDX", "NQ=F", "^VIX"]
 
-# Festivos NYSE 2026-2027 (evita correr en días cerrados)
 NYSE_HOLIDAYS = {
     "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03",
     "2026-05-25", "2026-06-19", "2026-07-03", "2026-09-07",
@@ -35,9 +33,6 @@ DATA_DIR = Path("data")
 DATA_DIR.mkdir(exist_ok=True)
 
 
-# =============================================================================
-# 1. CLIENTE HTTP LIGERO PARA TURSO (/v2/pipeline, cero SDK requerido)
-# =============================================================================
 class TursoHTTP:
     def __init__(self, db_url: str, token: str):
         if not db_url or not token:
@@ -80,10 +75,28 @@ class TursoHTTP:
         )
         resp.raise_for_status()
         body = resp.json()
-        for res in body.get("results", []):
+        out_rows = []
+        for res in body.get("results", [])[:len(statements)]:
             if res.get("type") == "error":
                 raise RuntimeError(f"Turso SQL error: {res.get('error')}")
-        return body
+            result = res.get("response", {}).get("result", {})
+            cols = [c["name"] for c in result.get("cols", [])]
+            rows = []
+            for r in result.get("rows", []):
+                obj = {}
+                for i, cell in enumerate(r):
+                    ctype = cell.get("type")
+                    if ctype == "null":
+                        obj[cols[i]] = None
+                    elif ctype == "integer":
+                        obj[cols[i]] = int(cell["value"])
+                    elif ctype == "float":
+                        obj[cols[i]] = float(cell["value"])
+                    else:
+                        obj[cols[i]] = cell.get("value")
+                rows.append(obj)
+            out_rows.append(rows)
+        return out_rows
 
     def init_schema(self):
         self.execute_batch([
@@ -110,18 +123,35 @@ class TursoHTTP:
             CREATE INDEX IF NOT EXISTS idx_snap_date_ticker
             ON snapshots (trade_date, ticker, snap_ts)
             """, None),
+            ("""
+            CREATE TABLE IF NOT EXISTS job_locks (
+                shift_key   TEXT PRIMARY KEY,
+                started_at  INTEGER NOT NULL
+            )
+            """, None),
         ])
+
+    def claim_shift_lock(self, shift_key: str, ttl_sec=14400) -> bool:
+        """Evita que el cron de respaldo duplique un turno que ya arrancó."""
+        now_sec = int(time.time())
+        [rows] = self.execute_batch([
+            ("SELECT started_at FROM job_locks WHERE shift_key = ?", [shift_key])
+        ])
+        if rows and (now_sec - rows[0]["started_at"] < ttl_sec):
+            return False
+        self.execute_batch([
+            ("INSERT OR REPLACE INTO job_locks (shift_key, started_at) VALUES (?, ?)", [shift_key, now_sec])
+        ])
+        return True
 
     def prune_old(self, keep_days=45):
         cutoff_ts = int(time.time()) - keep_days * 86400
         self.execute_batch([
-            ("DELETE FROM snapshots WHERE snap_ts < ?", [cutoff_ts])
+            ("DELETE FROM snapshots WHERE snap_ts < ?", [cutoff_ts]),
+            ("DELETE FROM job_locks WHERE started_at < ?", [int(time.time()) - 7 * 86400]),
         ])
 
 
-# =============================================================================
-# 2. CBOE OPTIONS + CÁLCULOS GEX / VEX / RÉGIMEN / PROJECTION
-# =============================================================================
 def fetch_cboe_chain(ticker: str):
     cboe_sym = f"_{ticker.upper()}" if ticker.upper() in INDICES else ticker.upper()
     url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{cboe_sym}.json"
@@ -208,7 +238,6 @@ def calc_atm_iv_and_em1d(df_calc: pd.DataFrame, spot: float):
 
 def build_scoped_nodes(df_calc: pd.DataFrame, spot: float):
     sub = df_calc[df_calc["open_interest"] > 0].copy()
-    # Filtramos strikes extremos muy lejanos (±25% de spot, ±50% en VIX) para mantener Turso liviano
     band = 0.50 if spot < 100 else 0.22
     sub = sub[(sub["strike"] >= spot * (1.0 - band)) & (sub["strike"] <= spot * (1.0 + band))]
     exps = sorted(sub["expiration"].unique())
@@ -230,7 +259,6 @@ def build_scoped_nodes(df_calc: pd.DataFrame, spot: float):
 
 
 def compute_regime_summary(df_calc: pd.DataFrame, spot: float):
-    """Resumen estructural multi-vencimiento (Front + 7 expiries) para Regime Detection."""
     sub = df_calc[(df_calc["open_interest"] > 0) & (df_calc["strike"] > 0)].copy()
     if sub.empty:
         return {"net_gex": 0.0, "net_vex": 0.0, "king_strike": spot, "king_gex": 0.0, "regime": "NEUTRAL"}
@@ -248,7 +276,6 @@ def compute_regime_summary(df_calc: pd.DataFrame, spot: float):
     king_strike = float(by_k.abs().idxmax()) if not by_k.empty else spot
     king_gex = round(float(by_k.loc[king_strike]), 2) if not by_k.empty else 0.0
 
-    # Clasificación de régimen: +GEX (LEAN / Rebotes) vs -GEX (CHASE / Tendencia)
     total_abs = float(by_k.abs().sum()) if not by_k.empty else 1.0
     ratio = net_gex / max(total_abs, 1e-6)
     if ratio >= 0.12:
@@ -268,7 +295,6 @@ def compute_regime_summary(df_calc: pd.DataFrame, spot: float):
 
 
 def build_projection_model(df_calc: pd.DataFrame, spot: float, atm_iv: float):
-    """Superficie rolling (front + 7 expiries) con sesgo corregido por régimen GEX/VEX."""
     sub = df_calc[(df_calc["open_interest"] > 0) & (df_calc["strike"] > 0)].copy()
     if sub.empty:
         return {"atmIv": atm_iv, "nodes": [], "horizons": {}}
@@ -292,21 +318,17 @@ def build_projection_model(df_calc: pd.DataFrame, spot: float, atm_iv: float):
         gex_arr = grouped["gex"].values.astype(float)
         vex_arr = grouped["vex"].values.astype(float)
 
-        # Centro de masa de nodos +GEX (imanes de estabilización) y -GEX (bolsas de aceleración)
         pos_w = np.maximum(gex_arr, 0.0)
         neg_w = np.maximum(-gex_arr, 0.0)
         pos_center = float(np.sum(strikes * pos_w) / pos_w.sum()) if pos_w.sum() > 0 else spot
         neg_center = float(np.sum(strikes * neg_w) / neg_w.sum()) if neg_w.sum() > 0 else spot
 
-        # Peso continuo según el régimen local (±3% de spot)
         local_mask = np.abs(strikes - spot) / spot <= 0.03
         local_net = float(gex_arr[local_mask].sum()) if local_mask.any() else float(gex_arr.sum())
         local_abs = max(float(np.abs(gex_arr[local_mask]).sum()) if local_mask.any() else float(np.abs(gex_arr).sum()), 1e-6)
-        # w_pos cerca de 1 en +GEX (atrae hacia pos_center); cerca de 0 en -GEX (acelera hacia neg_center)
         w_pos = 0.5 * (1.0 + float(np.tanh(2.5 * (local_net / local_abs))))
         gex_shift = w_pos * (pos_center - spot) + (1.0 - w_pos) * (neg_center - spot)
 
-        # Empuje acotado de VEX neto
         vex_net = float(vex_arr.sum())
         vex_abs = max(float(np.abs(vex_arr).sum()), 1e-6)
         max_1d = spot * atm_iv * np.sqrt(1.0 / 252.0)
@@ -345,9 +367,6 @@ def build_projection_model(df_calc: pd.DataFrame, spot: float, atm_iv: float):
     return {"atmIv": atm_iv, "nodes": nodes, "horizons": horizons}
 
 
-# =============================================================================
-# 3. VELAS 1M DE YAHOO PARA ARCHIVO HISTÓRICO DE BACKTESTING
-# =============================================================================
 def fetch_yahoo_1m_df(yahoo_sym: str, range_str="2d"):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     try:
@@ -401,23 +420,24 @@ def dump_candles_parquet(trade_date_str: str, range_str="2d"):
     all_c = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["symbol", "time"])
     out_path = DATA_DIR / f"candles_{trade_date_str}.parquet"
     all_c.to_parquet(out_path, index=False, compression="zstd")
-    print(f"[PARQUET] Velas guardadas: {out_path} ({len(all_c)} filas)")
-
-
-def flush_options_parquet(raw_chunks: list, trade_date_str: str, shift_tag: str):
-    if not raw_chunks:
-        return
-    df_all = pd.concat(raw_chunks, ignore_index=True)
-    out_path = DATA_DIR / f"options_{trade_date_str}_{shift_tag}.parquet"
-    df_all.to_parquet(out_path, index=False, compression="zstd")
     size_mb = out_path.stat().st_size / (1024 * 1024)
-    print(f"[PARQUET] Opciones guardadas: {out_path} ({len(df_all)} filas, {size_mb:.2f} MB)")
+    print(f"[PARQUET] Velas guardadas: {out_path} ({len(all_c)} filas, {size_mb:.2f} MB)")
 
 
-# =============================================================================
-# 4. LOOP PRINCIPAL CON RELOJ NY AUTOMÁTICO (EST/EDT)
-# =============================================================================
-def collect_cycle(db: TursoHTTP, last_cboe_ts: dict, raw_chunks: list, trade_date_str: str, force=False):
+def flush_options_parquet_by_ticker(raw_by_ticker: dict, trade_date_str: str, shift_tag: str):
+    """Guarda 1 archivo compacto por ticker (primeros 12 vencimientos, ±15% spot) -> ~2-6 MB c/u."""
+    for sym, chunks in raw_by_ticker.items():
+        if not chunks:
+            continue
+        df_all = pd.concat(chunks, ignore_index=True)
+        df_all = df_all.sort_values(["expiration", "strike", "type", "snap_ts"]).reset_index(drop=True)
+        out_path = DATA_DIR / f"options_{trade_date_str}_{shift_tag}_{sym}.parquet"
+        df_all.to_parquet(out_path, index=False, compression="zstd")
+        size_mb = out_path.stat().st_size / (1024 * 1024)
+        print(f"[PARQUET] {out_path.name} ({len(df_all)} filas, {size_mb:.2f} MB)")
+
+
+def collect_cycle(db: TursoHTTP, last_cboe_ts: dict, raw_by_ticker: dict, trade_date_str: str, force=False):
     now_sec = int(time.time())
     stmts = []
     saved_tickers = []
@@ -425,7 +445,6 @@ def collect_cycle(db: TursoHTTP, last_cboe_ts: dict, raw_chunks: list, trade_dat
     for sym in TICKERS:
         try:
             spot, cboe_ts, df_raw = fetch_cboe_chain(sym)
-            # Evitar duplicados si el CDN de CBOE devolvió exactamente el mismo timestamp
             if not force and cboe_ts and last_cboe_ts.get(sym) == cboe_ts:
                 continue
 
@@ -433,6 +452,15 @@ def collect_cycle(db: TursoHTTP, last_cboe_ts: dict, raw_chunks: list, trade_dat
             atm_iv, em1d = calc_atm_iv_and_em1d(df_calc, spot)
             scoped = build_scoped_nodes(df_calc, spot)
             regime = compute_regime_summary(df_calc, spot)
+
+            # Blindaje anti-subasta de apertura CBOE (evita guardar snapshots con IV/Gamma en 0)
+            if not scoped["gex"]["next"] and not scoped["gex"]["week"]:
+                print(f"[SKIP-EMPTY] {sym}: CBOE sin nodos válidos (subasta apertura), ignorado.")
+                continue
+            if sym != "VIX" and abs(regime["net_gex"]) < 0.01 and abs(regime["king_gex"]) < 0.01:
+                print(f"[SKIP-ZERO] {sym}: CBOE devolvió GEX=0 temporal, ignorado.")
+                continue
+
             proj = build_projection_model(df_calc, spot, atm_iv)
 
             stmts.append((
@@ -452,23 +480,28 @@ def collect_cycle(db: TursoHTTP, last_cboe_ts: dict, raw_chunks: list, trade_dat
                 ],
             ))
 
-            # Buffer liviano de cadena cruda para backtesting (solo contratos con OI o volumen)
-            keep_mask = (df_calc["open_interest"] > 0) | (df_calc["volume"] > 0)
+            # Filtro compacto para backtesting: primeros 12 vencimientos + strikes ±15% (±45% en VIX)
+            exps_keep = sorted(df_calc["expiration"].unique())[:12]
+            band = 0.45 if sym == "VIX" else 0.15
+            keep_mask = (
+                df_calc["expiration"].isin(exps_keep)
+                & (df_calc["strike"] >= spot * (1.0 - band))
+                & (df_calc["strike"] <= spot * (1.0 + band))
+                & ((df_calc["open_interest"] > 0) | (df_calc["volume"] > 0))
+            )
             slim = df_calc.loc[keep_mask, [
                 "expiration", "type", "strike", "open_interest", "volume",
                 "iv", "delta", "gamma", "vega", "theta", "bid", "ask",
                 "last_trade_price", "gex", "vex",
             ]].copy()
             slim["snap_ts"] = np.int64(now_sec)
-            slim["ticker"] = sym
             slim["spot"] = np.float32(spot)
-            slim["cboe_ts"] = cboe_ts
             slim["expiration"] = slim["expiration"].dt.strftime("%Y-%m-%d")
             for fcol in ["strike", "iv", "delta", "gamma", "vega", "theta", "bid", "ask", "last_trade_price", "gex", "vex"]:
                 slim[fcol] = slim[fcol].astype(np.float32)
             for icol in ["open_interest", "volume"]:
                 slim[icol] = slim[icol].astype(np.int32)
-            raw_chunks.append(slim)
+            raw_by_ticker[sym].append(slim)
 
             last_cboe_ts[sym] = cboe_ts
             saved_tickers.append(f"{sym}={spot:.2f}({regime['regime']})")
@@ -481,7 +514,7 @@ def collect_cycle(db: TursoHTTP, last_cboe_ts: dict, raw_chunks: list, trade_dat
         print(f"[{ny_str} ET] Turso OK -> " + " | ".join(saved_tickers))
     else:
         ny_str = datetime.now(NY_TZ).strftime("%H:%M:%S")
-        print(f"[{ny_str} ET] Sin cambios en caché CBOE.")
+        print(f"[{ny_str} ET] Sin cambios nuevos en caché CBOE.")
 
 
 def ny_minutes_now():
@@ -493,6 +526,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["once", "shift1", "shift2"], default="once")
     parser.add_argument("--interval", type=int, default=60)
+    parser.add_argument("--scheduled", action="store_true")
     args = parser.parse_args()
 
     now_ny, _ = ny_minutes_now()
@@ -505,24 +539,29 @@ def main():
 
     db = TursoHTTP(TURSO_URL_RAW, TURSO_TOKEN)
     db.init_schema()
+
+    if args.scheduled and args.mode in ("shift1", "shift2"):
+        lock_key = f"{args.mode}_{trade_date_str}"
+        if not db.claim_shift_lock(lock_key):
+            print(f"[SKIP-LOCK] {lock_key} ya fue reclamado por el cron principal. Saliendo limpio.")
+            return
+
     print(f"[INIT] Conectado a Turso. Modo={args.mode} | Fecha NY={trade_date_str}")
 
     last_cboe_ts = {}
-    raw_chunks = []
+    raw_by_ticker = {sym: [] for sym in TICKERS}
 
     if args.mode == "once":
-        collect_cycle(db, last_cboe_ts, raw_chunks, trade_date_str, force=True)
-        flush_options_parquet(raw_chunks, trade_date_str, "once")
+        collect_cycle(db, last_cboe_ts, raw_by_ticker, trade_date_str, force=True)
+        flush_options_parquet_by_ticker(raw_by_ticker, trade_date_str, "once")
         dump_candles_parquet(trade_date_str, range_str="2d")
         return
 
-    # Ventanas exactas en hora Nueva York (inmunes a cambio de horario EST/EDT)
     if args.mode == "shift1":
         start_min, end_min = 9 * 60 + 20, 13 * 60 + 0   # 09:20 - 13:00 ET
     else:
         start_min, end_min = 12 * 60 + 55, 16 * 60 + 15  # 12:55 - 16:15 ET
 
-    # Espera silenciosa si GitHub Actions arrancó temprano
     while True:
         now_ny, mins = ny_minutes_now()
         if mins >= start_min:
@@ -540,18 +579,16 @@ def main():
                 break
 
             t0 = time.time()
-            collect_cycle(db, last_cboe_ts, raw_chunks, trade_date_str, force=False)
+            collect_cycle(db, last_cboe_ts, raw_by_ticker, trade_date_str, force=False)
 
-            # Respaldo incremental en disco cada 30 minutos
             if time.time() - last_flush >= 1800:
-                flush_options_parquet(raw_chunks, trade_date_str, args.mode)
+                flush_options_parquet_by_ticker(raw_by_ticker, trade_date_str, args.mode)
                 last_flush = time.time()
 
             elapsed = time.time() - t0
-            sleep_s = max(5.0, args.interval - elapsed)
-            time.sleep(sleep_s)
+            time.sleep(max(5.0, args.interval - elapsed))
     finally:
-        flush_options_parquet(raw_chunks, trade_date_str, args.mode)
+        flush_options_parquet_by_ticker(raw_by_ticker, trade_date_str, args.mode)
         if args.mode == "shift2":
             dump_candles_parquet(trade_date_str, range_str="1d")
             try:
