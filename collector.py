@@ -144,7 +144,7 @@ class TursoHTTP:
         ])
         return True
 
-    def prune_old(self, keep_days=45):
+    def prune_old(self, keep_days=10):
         cutoff_ts = int(time.time()) - keep_days * 86400
         self.execute_batch([
             ("DELETE FROM snapshots WHERE snap_ts < ?", [cutoff_ts]),
